@@ -20,6 +20,7 @@ from pypdf import PdfReader, PdfWriter
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
+import ecc_core
 import ecc_elgamal
 import ecdh
 import ecdsa
@@ -27,16 +28,11 @@ import ecdsa
 # ----------------------------------------------------------------------------
 # Konstanta Domain ECC Bank Nusantara & Parameter Keamanan
 # ----------------------------------------------------------------------------
-BANK_ECC_DOMAIN = {
-    "name": "Bank Nusantara E_10007(3, 6)",
-    "p": 10007,
-    "a": 3,
-    "b": 6,
-    "G": (5, 4270),
-    "n": 10039,
-}
+BANK_ECC_DOMAIN = dict(ecc_core.STANDARD_CURVES["E_10007"])
+NIST_P256_DOMAIN = dict(ecc_core.STANDARD_CURVES["NIST_P256"])
 
-PBKDF2_ITERATIONS = 50000
+# Rekomendasi OWASP Password Storage Cheat Sheet: minimal 600.000 iterasi PBKDF2-HMAC-SHA256
+PBKDF2_ITERATIONS = 600000
 PDF_SIGNATURE_META_KEY = "/ECC_Signature"
 PDF_SIGN_DOMAIN_TAG = "BANK-NUSANTARA-PDF-ECDSA-v1"
 VAULT_KEY_DOMAIN_TAG = b"BANK-NUSANTARA-VAULT-KEY-v1"
@@ -177,9 +173,10 @@ def rotate_user_ecc_keypair(
 ) -> dict:
     """
     Memperbarui pasangan kunci ECC (d, Q) pengguna (acak atau nilai manual preferred_d).
-    Otomatis mengenkripsi ulang pasangan titik ECC ElGamal STAN pada kasus milik pengguna
-    agar brankas eksisting tetap terbaca, sementara tanda tangan PDF lama tetap terikat
-    pada kunci publik lama untuk demonstrasi rotasi kunci.
+    Otomatis menurunkan ulang vault_key baru serta mengenkripsi ulang seluruh ciphertext
+    brankas milik pengguna (encrypted_fields, encrypted_pdf, dan pasangan titik ECC ElGamal
+    STAN) agar kunci lama tidak lagi dapat membuka brankas, sementara tanda tangan PDF lama
+    tetap terikat pada kunci publik lama untuk demonstrasi rotasi kunci.
     """
     user = store["users"].get(username)
     if not user:
@@ -187,13 +184,21 @@ def rotate_user_ecc_keypair(
 
     dom = store["domain"]
     old_d = user["d"]
+    old_vault_key = user["vault_key"]
     kp = ecdh.generate_keypair(
         dom["p"], dom["a"], dom["b"], dom["G"], dom["n"], preferred_d=preferred_d
     )
+    new_vault_key = derive_user_vault_key(kp["d"], user["salt_hex"])
 
-    # Enkripsi ulang kode STAN ECC ElGamal milik pengguna ke kunci publik baru Q
+    # Enkripsi ulang seluruh aset brankas milik pengguna ke kunci baru (vault_key & Q baru)
     for vault_rec in store["cases"].values():
         if vault_rec["owner_username"] == username:
+            dec_fields = ecdh.decrypt_message(vault_rec["encrypted_fields"], old_vault_key)
+            if not dec_fields["is_valid"]:
+                raise ValueError(f"Gagal memigrasi field kasus {vault_rec['case_id']}: {dec_fields['message']}")
+            dec_pdf = ecdh.decrypt_message(vault_rec["encrypted_pdf"], old_vault_key)
+            if not dec_pdf["is_valid"]:
+                raise ValueError(f"Gagal memigrasi PDF kasus {vault_rec['case_id']}: {dec_pdf['message']}")
             stan_plain = ecc_elgamal.decrypt_text(
                 vault_rec["stan_elgamal_pairs"],
                 old_d,
@@ -211,11 +216,14 @@ def rotate_user_ecc_keypair(
                 dom["G"],
                 dom["n"],
             )
+            vault_rec["encrypted_fields"] = ecdh.encrypt_message(dec_fields["plaintext"], new_vault_key)
+            vault_rec["encrypted_pdf"] = ecdh.encrypt_message(dec_pdf["plaintext"], new_vault_key)
             vault_rec["stan_elgamal_pairs"] = re_enc["cipher_pairs"]
             vault_rec["stan_elgamal_records"] = re_enc["records"]
 
     user["d"] = kp["d"]
     user["Q"] = kp["Q"]
+    user["vault_key"] = new_vault_key
     user["fingerprint"] = compute_public_key_fingerprint(kp["Q"])
     return user
 
@@ -340,11 +348,12 @@ def sign_pdf_ecdsa(
     signer_user: dict,
     domain: dict = None,
     custom_k: int = None,
+    deterministic: bool = False,
 ) -> tuple[bytes, dict]:
     """
     Menandatangani berkas PDF menggunakan kunci privat ECDSA milik penandatangan
-    (dengan nonce acak atau custom_k deterministik) dan menyematkan segel tanda tangan
-    ke metadata PDF (/ECC_Signature).
+    (nonce acak CSPRNG, RFC 6979 deterministik, atau custom_k manual) dan menyematkan
+    segel tanda tangan ke metadata PDF (/ECC_Signature).
     """
     dom = domain or BANK_ECC_DOMAIN
     doc_hash = compute_pdf_content_hash(pdf_bytes)
@@ -360,6 +369,7 @@ def sign_pdf_ecdsa(
         dom["G"],
         dom["n"],
         custom_k=custom_k,
+        deterministic=deterministic,
     )
 
     sig_meta = {
@@ -516,6 +526,13 @@ def verify_pdf_ecdsa(
         final_status = "TAMPERED"
         final_valid = False
         final_msg = "Tanda tangan ECDSA tidak cocok dengan kunci publik yang diverifikasi."
+    elif expected_Q is None and key_registry_match is False:
+        final_status = "KEY_MISMATCH"
+        final_valid = False
+        final_msg = (
+            f"Tanda tangan cocok terhadap kunci tertanam, tetapi kunci publik tertanam berbeda "
+            f"dari direktori aktif '{signer_username}' (indikasi rotasi kunci atau public-key spoofing)."
+        )
     else:
         final_status = "VERIFIED"
         final_valid = True
@@ -791,11 +808,16 @@ def sign_case_pdf_in_vault(
     case_id: str,
     owner_user: dict,
     custom_k: int = None,
+    deterministic: bool = False,
 ) -> dict:
     """Menandatangani PDF sengketa di dalam brankas menggunakan ECDSA lalu menyimpannya kembali terenkripsi."""
     decrypted = decrypt_dispute_case(store, case_id, owner_user)
     signed_pdf, sig_record = sign_pdf_ecdsa(
-        decrypted["pdf_bytes"], owner_user, domain=store["domain"], custom_k=custom_k
+        decrypted["pdf_bytes"],
+        owner_user,
+        domain=store["domain"],
+        custom_k=custom_k,
+        deterministic=deterministic,
     )
 
     vault_record = store["cases"][case_id]

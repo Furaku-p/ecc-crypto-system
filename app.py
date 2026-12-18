@@ -34,6 +34,7 @@ STATUS_META = {
     "TAMPERED": ("st-err", "TAMPERED"),
     "REVOKED": ("st-err", "REVOKED"),
     "INVALID_SIGNATURE": ("st-warn", "INVALID_SIGNATURE"),
+    "KEY_MISMATCH": ("st-warn", "KEY_MISMATCH"),
     "PENDING": ("st-warn", "PENDING"),
     "UNSIGNED": ("st-muted", "UNSIGNED"),
 }
@@ -367,12 +368,13 @@ with st.sidebar:
             f'<div class="sb-kv">'
             f"<strong>{html.escape(active_user['full_name'])}</strong><br>"
             f"{html.escape(active_user['username'])} · {html.escape(active_user['role'])}<br>"
-            f"d = <code>{active_user['d']}</code><br>"
+            f"d (Demo) = <code>{active_user['d']}</code><br>"
             f"Q = <code>{html.escape(format_point(active_user['Q']))}</code><br>"
             f"FP = <code>{html.escape(active_user['fingerprint'])}</code>"
             f"</div>",
             unsafe_allow_html=True,
         )
+        st.caption("Mode edukasi: skalar d ditampilkan untuk verifikasi demo; di produksi disimpan di HSM.")
         st.divider()
         st.caption("Beralih Akun")
         for uname, urec in store["users"].items():
@@ -1296,7 +1298,7 @@ def render_portal(store: dict, domain: dict, active_user: dict) -> None:
                     pk1.text_input(
                         f"Nonce k (1..{domain['n'] - 1})",
                         key="pdf_sign_custom_k",
-                        placeholder="Kosong = acak",
+                        placeholder="Kosong = acak / RFC 6979",
                     )
                     pk2.markdown("<div style='height:1.72rem'></div>", unsafe_allow_html=True)
                     pk2.button(
@@ -1314,6 +1316,11 @@ def render_portal(store: dict, domain: dict, active_user: dict) -> None:
                         width="stretch",
                         key="btn_pdf_rand_k",
                     )
+                    use_rfc6979 = st.checkbox(
+                        "Gunakan nonce deterministik RFC 6979 (jika k kosong)",
+                        value=True,
+                        key="pdf_use_rfc6979",
+                    )
 
                     ac1, ac2, ac3 = st.columns(3)
                     if ac1.button("Tandatangani", type="primary", width="stretch", key="btn_sign_work_pdf"):
@@ -1322,7 +1329,11 @@ def render_portal(store: dict, domain: dict, active_user: dict) -> None:
                             if k_opt is not None:
                                 validate_scalar_range(k_opt, domain["n"], "k")
                             signed_b, sig_rec = bank_service.sign_pdf_ecdsa(
-                                active_pdf, active_user, domain=domain, custom_k=k_opt
+                                active_pdf,
+                                active_user,
+                                domain=domain,
+                                custom_k=k_opt,
+                                deterministic=(use_rfc6979 and k_opt is None),
                             )
                             st.session_state.pdf_work_bytes = signed_b
                             base = (active_pdf_name or "dokumen.pdf").removesuffix(".pdf")
