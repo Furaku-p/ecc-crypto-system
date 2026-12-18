@@ -339,6 +339,10 @@ def decrypt_text(
         C1, C2 = pair
         if C1 is None or not is_on_curve(C1, p, a, b):
             raise ValueError(f"Titik C1={C1} pada indeks {idx} tidak berada pada kurva eliptik.")
+        if scalar_mult(n, C1, p, a, b) is not None:
+            raise ValueError(
+                f"Titik C1={C1} pada indeks {idx} tidak berada pada subgrup berorde n={n}."
+            )
         if not is_on_curve(C2, p, a, b):
             raise ValueError(f"Titik C2={C2} pada indeks {idx} tidak berada pada kurva eliptik.")
 

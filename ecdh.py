@@ -1,7 +1,9 @@
 """
 ecdh.py
 Implementasi Protokol Pertukaran Kunci Elliptic Curve Diffie-Hellman (ECDH)
-dan Enkripsi Simetris Terautentikasi Berbasis Kunci Sesi SHA-256 / HMAC-SHA256.
+sesuai NIST SP 800-56A Rev. 3 (validasi kunci publik penuh) dengan derivasi
+kunci HKDF-SHA256 (RFC 5869 / NIST SP 800-56C Rev. 2) dan enkripsi simetris
+terautentikasi (PRF-CTR HMAC-SHA256 + Encrypt-then-MAC HMAC-SHA256).
 """
 
 import hashlib
@@ -16,13 +18,41 @@ from ecc_core import (
 )
 
 # ----------------------------------------------------------------------------
-# Konstanta Pemisahan Domain & Parameter Simetris
+# Konstanta Pemisahan Domain, HKDF-SHA256 (RFC 5869) & Parameter Simetris
 # ----------------------------------------------------------------------------
-KDF_DOMAIN_TAG = b"ECC-ECDH-SHA256-SESSION-v1"
-KEYSTREAM_DOMAIN_TAG = b"ECC-ECDH-CTR-STREAM-v1"
-MAC_DOMAIN_TAG = b"ECC-ECDH-HMAC-SHA256-v1"
+KDF_DOMAIN_TAG = b"ECC-ECDH-HKDF-SHA256-SESSION-v2"
+KEYSTREAM_DOMAIN_TAG = b"ECC-ECDH-HMAC-CTR-STREAM-v2"
+MAC_DOMAIN_TAG = b"ECC-ECDH-HMAC-SHA256-v2"
 NONCE_BYTES = 16
 SESSION_KEY_BYTES = 32
+
+
+def hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
+    """HKDF-Extract berbasis HMAC-SHA256 sesuai RFC 5869 Bagian 2.2."""
+    if not salt:
+        salt = b"\x00" * hashlib.sha256().digest_size
+    return hmac.new(salt, ikm, hashlib.sha256).digest()
+
+
+def hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
+    """HKDF-Expand berbasis HMAC-SHA256 sesuai RFC 5869 Bagian 2.3."""
+    hash_len = hashlib.sha256().digest_size
+    if length < 0 or length > 255 * hash_len:
+        raise ValueError(f"Panjang keluaran HKDF-Expand {length} di luar batas valid.")
+    okm = bytearray()
+    t = b""
+    counter = 1
+    while len(okm) < length:
+        t = hmac.new(prk, t + info + bytes([counter]), hashlib.sha256).digest()
+        okm.extend(t)
+        counter += 1
+    return bytes(okm[:length])
+
+
+def hkdf_sha256(ikm: bytes, length: int, salt: bytes = b"", info: bytes = b"") -> bytes:
+    """Fungsi derivasi kunci lengkap HKDF-SHA256 (Extract-then-Expand, RFC 5869)."""
+    prk = hkdf_extract(salt, ikm)
+    return hkdf_expand(prk, info, length)
 
 
 # ----------------------------------------------------------------------------
@@ -141,10 +171,16 @@ def compute_shared_secret(
         raise ValueError("Titik rahasia bersama S tidak valid (menghasilkan titik tak hingga O).")
 
     x_s, y_s = S
-    kdf_material = (
-        KDF_DOMAIN_TAG + f"|p={p}|a={a}|b={b}|n={n}|x={x_s}|y={y_s}".encode("utf-8")
-    )
-    session_key = hashlib.sha256(kdf_material).hexdigest()
+    # Pengkodean kanonis koordinat x_S (FE2OSP / SEC 1) + konteks domain untuk HKDF-SHA256
+    coord_len = (p.bit_length() + 7) // 8
+    ikm = x_s.to_bytes(coord_len, byteorder="big")
+    domain_salt = hashlib.sha256(f"p={p}|a={a}|b={b}|n={n}".encode("utf-8")).digest()
+    session_key = hkdf_sha256(
+        ikm=ikm,
+        length=SESSION_KEY_BYTES,
+        salt=domain_salt,
+        info=KDF_DOMAIN_TAG,
+    ).hex()
 
     return {
         "S": S,
@@ -156,12 +192,13 @@ def compute_shared_secret(
 
 
 # ----------------------------------------------------------------------------
-# Enkripsi & Dekripsi Pesan Terautentikasi (SHA-256 CTR + HMAC-SHA256)
+# Enkripsi & Dekripsi Pesan Terautentikasi (HMAC-SHA256 CTR + Encrypt-then-MAC)
 # ----------------------------------------------------------------------------
 def _parse_session_key(session_key_hex: str) -> tuple[bytes, bytes]:
     """
     Memvalidasi string kunci sesi heksadesimal 32 byte dan menurunkan pasangan
-    kunci enkripsi (enc_key) serta kunci autentikasi (mac_key) secara terpisah.
+    kunci enkripsi (enc_key) serta kunci autentikasi (mac_key) secara terpisah
+    melalui HKDF-Expand (RFC 5869) dengan pemisahan domain.
     """
     if not isinstance(session_key_hex, str):
         raise ValueError("Kunci sesi harus berupa string heksadesimal.")
@@ -175,17 +212,24 @@ def _parse_session_key(session_key_hex: str) -> tuple[bytes, bytes]:
             f"Panjang kunci sesi harus tepat {SESSION_KEY_BYTES} byte (64 karakter heksadesimal)."
         )
 
-    enc_key = hashlib.sha256(KEYSTREAM_DOMAIN_TAG + key_bytes).digest()
-    mac_key = hashlib.sha256(MAC_DOMAIN_TAG + key_bytes).digest()
+    enc_key = hkdf_expand(key_bytes, KEYSTREAM_DOMAIN_TAG, SESSION_KEY_BYTES)
+    mac_key = hkdf_expand(key_bytes, MAC_DOMAIN_TAG, SESSION_KEY_BYTES)
     return enc_key, mac_key
 
 
 def _generate_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-    """Membangkitkan keystream sepanjang length byte menggunakan SHA-256 mode counter."""
+    """
+    Membangkitkan keystream sepanjang length byte menggunakan PRF HMAC-SHA256
+    dalam mode counter (kebal terhadap length-extension attack).
+    """
     stream = bytearray()
     counter = 0
     while len(stream) < length:
-        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, byteorder="big")).digest()
+        block = hmac.new(
+            enc_key,
+            nonce + counter.to_bytes(4, byteorder="big"),
+            hashlib.sha256,
+        ).digest()
         stream.extend(block)
         counter += 1
     return bytes(stream[:length])

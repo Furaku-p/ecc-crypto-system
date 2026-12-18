@@ -5,10 +5,48 @@ Implementasi mandiri tanpa dependensi pustaka kriptografi eksternal.
 """
 
 # ----------------------------------------------------------------------------
-# Konstanta Batas Keamanan Komputasi
+# Konstanta Batas Keamanan Komputasi & Parameter Kurva Standar
 # ----------------------------------------------------------------------------
-MAX_PRIME_VALUE = 10**13
+# Mendukung hingga kurva 521-bit (termasuk NIST P-256 / secp256r1 dan P-521)
+MAX_PRIME_VALUE = 1 << 521
 MAX_SCALAR_STEPS = 200000
+
+# Parameter domain standar (FIPS 186-5 / SEC 2 v2.0 & kurva edukasi Bank Nusantara)
+STANDARD_CURVES = {
+    "E_10007": {
+        "name": "Bank Nusantara E_10007(3, 6)",
+        "p": 10007,
+        "a": 3,
+        "b": 6,
+        "G": (5, 4270),
+        "n": 10039,
+        "h": 1,
+    },
+    "NIST_P256": {
+        "name": "NIST P-256 (secp256r1)",
+        "p": 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF,
+        "a": 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC,
+        "b": 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B,
+        "G": (
+            0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+            0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+        ),
+        "n": 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551,
+        "h": 1,
+    },
+}
+
+_SMALL_PRIMES = (
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37,
+    41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+)
+# 12 basis deterministik Miller-Rabin (terbukti eksak untuk seluruh n < 3.317 * 10^24)
+_MR_DETERMINISTIC_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+# Basis prima tambahan untuk bilangan besar (total >= 40 basis -> galat < 4^-40 = 2^-80)
+_MR_EXTRA_BASES = (
+    41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101,
+    103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173,
+)
 
 
 # ----------------------------------------------------------------------------
@@ -16,20 +54,38 @@ MAX_SCALAR_STEPS = 200000
 # ----------------------------------------------------------------------------
 def is_prime(n: int) -> bool:
     """
-    Uji keprimaan bilangan bulat menggunakan metode Trial Division 6k +/- 1.
-    Mengembalikan True jika n bilangan prima, False jika sebaliknya.
+    Uji keprimaan bilangan bulat menggunakan saringan prima kecil diikuti
+    uji Miller-Rabin (deterministik untuk n < 3.317 * 10^24 dan 40 basis
+    prima untuk modulus kriptografi besar seperti 256-bit hingga 521-bit).
     """
-    if isinstance(n, bool) or n < 2:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 2:
         return False
-    if n in (2, 3):
-        return True
-    if n % 2 == 0 or n % 3 == 0:
-        return False
-    i = 5
-    while i * i <= n:
-        if n % i == 0 or n % (i + 2) == 0:
+    for sp in _SMALL_PRIMES:
+        if n == sp:
+            return True
+        if n % sp == 0:
             return False
-        i += 6
+
+    # Tulis n - 1 = d * 2^s dengan d ganjil
+    d = n - 1
+    s = 0
+    while (d & 1) == 0:
+        d >>= 1
+        s += 1
+
+    bases = _MR_DETERMINISTIC_BASES if n < (1 << 64) else (_MR_DETERMINISTIC_BASES + _MR_EXTRA_BASES)
+    for a in bases:
+        if a >= n:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
     return True
 
 
@@ -138,6 +194,40 @@ def point_negate(P: tuple[int, int] | None, p: int) -> tuple[int, int] | None:
     return (x % p, (-y) % p)
 
 
+def _point_add_unchecked(
+    P: tuple[int, int] | None,
+    Q: tuple[int, int] | None,
+    p: int,
+    a: int,
+) -> tuple[int, int] | None:
+    """
+    Penjumlahan titik internal tanpa validasi ulang kurva/titik (dipanggil setelah
+    validasi awal pada scalar_mult_trace agar komputasi 256-bit tetap efisien).
+    """
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+
+    x1, y1 = P
+    x2, y2 = Q
+
+    if x1 == x2 and (y1 + y2) % p == 0:
+        return None
+
+    if P == Q:
+        numerator = (3 * x1 * x1 + a) % p
+        denominator = (2 * y1) % p
+    else:
+        numerator = (y2 - y1) % p
+        denominator = (x2 - x1) % p
+
+    slope = (numerator * mod_inverse(denominator, p)) % p
+    x3 = (slope * slope - x1 - x2) % p
+    y3 = (slope * (x1 - x3) - y1) % p
+    return (x3, y3)
+
+
 def point_add(
     P: tuple[int, int] | None,
     Q: tuple[int, int] | None,
@@ -165,32 +255,7 @@ def point_add(
     if not is_on_curve(Q, p, a, b):
         raise ValueError(f"Titik Q={Q} tidak berada pada kurva eliptik.")
 
-    # Kasus 1: Elemen identitas O (None)
-    if P is None:
-        return Q
-    if Q is None:
-        return P
-
-    x1, y1 = P
-    x2, y2 = Q
-
-    # Kasus 2: Titik saling invers P + (-P) = O (termasuk penggandaan saat y1 == 0)
-    if x1 == x2 and (y1 + y2) % p == 0:
-        return None
-
-    # Kasus 3: Penggandaan titik (Point Doubling, P == Q)
-    if P == Q:
-        numerator = (3 * x1 * x1 + a) % p
-        denominator = (2 * y1) % p
-    # Kasus 4: Penjumlahan dua titik berbeda (Chord Slope, P != Q)
-    else:
-        numerator = (y2 - y1) % p
-        denominator = (x2 - x1) % p
-
-    slope = (numerator * mod_inverse(denominator, p)) % p
-    x3 = (slope * slope - x1 - x2) % p
-    y3 = (slope * (x1 - x3) - y1) % p
-    return (x3, y3)
+    return _point_add_unchecked(P, Q, p, a)
 
 
 # ----------------------------------------------------------------------------
@@ -240,10 +305,10 @@ def scalar_mult_trace(
     for step, bit_char in enumerate(bits, start=1):
         bit = int(bit_char)
         before = R
-        doubled = point_add(R, R, p, a, b)
+        doubled = _point_add_unchecked(R, R, p, a)
 
         if bit == 1:
-            R = point_add(doubled, base, p, a, b)
+            R = _point_add_unchecked(doubled, base, p, a)
             operation = "DOUBLE + ADD"
         else:
             R = doubled

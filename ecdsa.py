@@ -1,10 +1,12 @@
 """
 ecdsa.py
 Implementasi Algoritma Tanda Tangan Digital Elliptic Curve (ECDSA)
-menggunakan SHA-256 sesuai standar FIPS 186-4 / SEC 1 tanpa pustaka kriptografi eksternal.
+menggunakan SHA-256 sesuai standar NIST FIPS 186-5 & SEC 1 v2.0,
+termasuk pembangkitan nonce deterministik RFC 6979 dan normalisasi Low-S.
 """
 
 import hashlib
+import hmac
 import secrets
 from ecc_core import (
     is_on_curve,
@@ -52,7 +54,7 @@ def hash_message_to_int(message: str | bytes, n: int) -> int:
     """
     Menghitung ringkasan SHA-256 dari pesan (str UTF-8 atau bytes) lalu memotong
     ke L_n bit paling kiri (leftmost bits) dengan L_n = n.bit_length() sesuai
-    standar ECDSA (FIPS 186-4).
+    standar ECDSA (NIST FIPS 186-5 Bagian 6.4).
     """
     if isinstance(n, bool) or not isinstance(n, int) or n <= 1:
         raise ValueError(f"Orde subgrup n={n} harus lebih besar dari 1.")
@@ -72,6 +74,104 @@ def hash_message_to_int(message: str | bytes, n: int) -> int:
     if digest_bits > bit_len_n:
         return h >> (digest_bits - bit_len_n)
     return h
+
+
+def _bits2int(b: bytes, qlen: int) -> int:
+    """RFC 6979 Bagian 2.3.2: konversi urutan bit ke bilangan bulat sepanjang qlen bit."""
+    blen = len(b) * 8
+    val = int.from_bytes(b, byteorder="big")
+    if blen > qlen:
+        val >>= blen - qlen
+    return val
+
+
+def _int2octets(x: int, rlen: int) -> bytes:
+    """RFC 6979 Bagian 2.3.3: pengkodean bilangan bulat ke rlen oktet big-endian."""
+    return x.to_bytes(rlen, byteorder="big")
+
+
+def _bits2octets(b: bytes, q: int, qlen: int, rlen: int) -> bytes:
+    """RFC 6979 Bagian 2.3.4: reduksi urutan bit modulo q lalu dikodekan ke rlen oktet."""
+    z1 = _bits2int(b, qlen)
+    z2 = z1 - q
+    if z2 < 0:
+        z2 = z1
+    return _int2octets(z2 % q, rlen)
+
+
+def generate_deterministic_k(
+    message: str | bytes,
+    d: int,
+    n: int,
+    G: tuple[int, int] = None,
+    p: int = None,
+    a: int = None,
+    b: int = None,
+) -> int:
+    """
+    Membangkitkan nonce deterministik k dalam [1, n - 1] sesuai RFC 6979 Bagian 3.2
+    (HMAC-DRBG berbasis SHA-256) sebagaimana diadopsi NIST FIPS 186-5 untuk mencegah
+    serangan pemakaian ulang nonce (nonce reuse) dan pembangkit acak lemah.
+    """
+    if isinstance(n, bool) or not isinstance(n, int) or n <= 2:
+        raise ValueError(f"Orde subgrup n={n} harus lebih besar dari 2.")
+    if isinstance(d, bool) or not isinstance(d, int) or not (1 <= d < n):
+        raise ValueError(f"Kunci privat d harus berada pada rentang 1 <= d <= {n - 1}.")
+
+    if isinstance(message, str):
+        data = message.encode("utf-8")
+    elif isinstance(message, (bytes, bytearray)):
+        data = bytes(message)
+    else:
+        raise ValueError("Pesan harus berupa string (str) atau bytes.")
+
+    h1 = hashlib.sha256(data).digest()
+    hlen = len(h1)
+    qlen = n.bit_length()
+    rlen = (qlen + 7) // 8
+
+    bx = _int2octets(d, rlen) + _bits2octets(h1, n, qlen, rlen)
+
+    V = b"\x01" * hlen
+    K = b"\x00" * hlen
+
+    K = hmac.new(K, V + b"\x00" + bx, hashlib.sha256).digest()
+    V = hmac.new(K, V, hashlib.sha256).digest()
+    K = hmac.new(K, V + b"\x01" + bx, hashlib.sha256).digest()
+    V = hmac.new(K, V, hashlib.sha256).digest()
+
+    z = _bits2int(h1, qlen)
+
+    for _ in range(MAX_SIGN_ATTEMPTS):
+        T = b""
+        while len(T) < rlen:
+            V = hmac.new(K, V, hashlib.sha256).digest()
+            T += V
+        k = _bits2int(T, qlen)
+        if 1 <= k < n:
+            if G is None or p is None or a is None or b is None:
+                return k
+            R = scalar_mult(k, G, p, a, b)
+            if R is not None:
+                r = R[0] % n
+                if r != 0:
+                    s = (mod_inverse(k, n) * (z + r * d)) % n
+                    if s != 0:
+                        return k
+        K = hmac.new(K, V + b"\x00", hashlib.sha256).digest()
+        V = hmac.new(K, V, hashlib.sha256).digest()
+
+    raise ValueError(
+        f"Gagal membangkitkan nonce deterministik RFC 6979 dalam {MAX_SIGN_ATTEMPTS} iterasi."
+    )
+
+
+def normalize_low_s(s: int, n: int) -> int:
+    """
+    Menormalisasi komponen s ke bentuk kanonis Low-S (s <= n // 2) untuk
+    mencegah signature malleability (r, s) <-> (r, n - s).
+    """
+    return n - s if s > n // 2 else s
 
 
 # ----------------------------------------------------------------------------
@@ -127,6 +227,8 @@ def sign_message(
     G: tuple[int, int],
     n: int,
     custom_k: int = None,
+    deterministic: bool = False,
+    low_s: bool = False,
 ) -> dict:
     """
     Membuat tanda tangan digital ECDSA (r, s) untuk pesan menggunakan kunci privat d:
@@ -161,6 +263,8 @@ def sign_message(
         s = (k_inv * (z + r * d)) % n
         if s == 0:
             raise ValueError(f"Komponen s bernilai 0 untuk k={custom_k}; pilih nilai k lain.")
+        if low_s:
+            s = normalize_low_s(s, n)
 
         return {
             "r": r,
@@ -169,6 +273,25 @@ def sign_message(
             "k": custom_k,
             "R": R,
             "trace": trace,
+            "nonce_mode": "manual",
+        }
+
+    if deterministic:
+        k = generate_deterministic_k(message, d, n, G=G, p=p, a=a, b=b)
+        R, trace = scalar_mult_trace(k, G, p, a, b)
+        r = R[0] % n
+        k_inv = mod_inverse(k, n)
+        s = (k_inv * (z + r * d)) % n
+        if low_s:
+            s = normalize_low_s(s, n)
+        return {
+            "r": r,
+            "s": s,
+            "z": z,
+            "k": k,
+            "R": R,
+            "trace": trace,
+            "nonce_mode": "rfc6979",
         }
 
     # Mode nonce acak: ulangi hingga r != 0 dan s != 0
@@ -184,6 +307,8 @@ def sign_message(
         s = (k_inv * (z + r * d)) % n
         if s == 0:
             continue
+        if low_s:
+            s = normalize_low_s(s, n)
 
         return {
             "r": r,
@@ -192,6 +317,7 @@ def sign_message(
             "k": k,
             "R": R,
             "trace": trace,
+            "nonce_mode": "csprng",
         }
 
     raise ValueError(
